@@ -26,12 +26,10 @@ One shared record for students, mentors and coordinators, from team registration
 
 <a href="docs/media/captrack-demo.mp4"><img src="docs/media/preview.gif" alt="Animated preview: student overview, task board, mentor reviews, coordinator cockpit and mentor allocation" width="85%" /></a>
 
-[**Play the full video with sound, including the run steps**](docs/media/captrack-demo.mp4)
 
 </div>
 
 
-The logins work on a demo installation that has the [demo data](#4-load-the-demo-data).
 
 ---
 
