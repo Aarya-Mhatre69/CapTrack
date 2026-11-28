@@ -14,13 +14,13 @@
 **Open-source capstone project tracking for colleges.**<br />
 One shared record for students, mentors and coordinators, from team registration to the final review.
 
-[**▶ Watch the video**](docs/media/captrack-demo.mp4) &nbsp;·&nbsp; [**Quick start**](#-quick-start) &nbsp;·&nbsp; [**Features**](#-features) &nbsp;·&nbsp; [**Deploy**](#-deploy) &nbsp;·&nbsp; [**Creator**](#-creator)
+
 
 </div>
 
 ---
 
-## 🎬 See it in 42 seconds
+
 
 <div align="center">
 
@@ -30,13 +30,6 @@ One shared record for students, mentors and coordinators, from team registration
 
 </div>
 
-## 🌐 Live demo
-
-| | |
-|---|---|
-| 🎬 **Video demo** | [Watch the 42-second walkthrough](docs/media/captrack-demo.mp4) |
-| 🔗 **Live website** | Deployment pending. See [Deploy on Vercel](#option-b-vercel-public-demo). |
-| 🔑 **Demo logins** | Password `Demo@1234`: student team `2026001`, mentor `mentor@demo.edu`, coordinator `coordinator@demo.edu` |
 
 The logins work on a demo installation that has the [demo data](#4-load-the-demo-data).
 
