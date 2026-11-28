@@ -5,11 +5,20 @@ services:
     region: oregon
     buildCommand: npm install --prefix backend && npm run build
     startCommand: npm start
+    healthCheckPath: /api/health
+    # Uploaded reports must survive redeploys. A persistent disk needs a paid Render plan:
+    # uncomment this block and the UPLOAD_DIR variable below before real use.
+    # disk:
+    #   name: captrack-uploads
+    #   mountPath: /var/data
+    #   sizeGB: 5
     envVars:
       - key: NODE_ENV
         value: production
       - key: PORT
         value: 10000
+      # - key: UPLOAD_DIR
+      #   value: /var/data/uploads
       - key: MONGODB_URI
         sync: false
       - key: JWT_SECRET

@@ -16,7 +16,10 @@ const taskSchema = new mongoose.Schema({
   },
   assignedTo: { type: String, default: '', trim: true },
   createdByName: { type: String, required: true },
+  dueDate: { type: Date, default: null },
   order: { type: Number, default: 0 },
 }, { timestamps: true });
+
+taskSchema.index({ teamId: 1, status: 1, order: 1 });
 
 module.exports = mongoose.model('Task', taskSchema);

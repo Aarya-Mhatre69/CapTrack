@@ -13,6 +13,9 @@ const submissionSchema = new mongoose.Schema({
     size: Number,
   }],
   version: { type: Number, default: 1 },
+  isLate: { type: Boolean, default: false },
 }, { timestamps: true });
+
+submissionSchema.index({ teamId: 1, milestoneId: 1 });
 
 module.exports = mongoose.model('Submission', submissionSchema);

@@ -1,45 +1,29 @@
 /** @type {import('tailwindcss').Config} */
 module.exports = {
-  content: ['./src/**/*.{js,jsx,ts,tsx}'],
+  content: ['./src/**/*.{js,jsx}'],
   theme: {
     extend: {
+      fontFamily: {
+        sans: ['"Plus Jakarta Sans"', 'system-ui', '-apple-system', 'Segoe UI', 'sans-serif'],
+      },
       colors: {
-        dark: {
-          950: '#05050a',
-          900: '#0d0d14',
-          800: '#13131d',
-          700: '#1a1a28',
-          600: '#22223a',
+        // One blue family drives the whole product.
+        brand: {
+          50: '#EEF4FF', 100: '#DCE8FF', 200: '#BDD3FF', 300: '#90B2FF', 400: '#5C89FA',
+          500: '#3869F2', 600: '#2250E0', 700: '#1C40BC', 800: '#1B3795', 900: '#1A2F73',
         },
-        accent: {
-          DEFAULT: '#6366f1',
-          hover: '#4f52d4',
-          muted: 'rgba(99,102,241,0.15)',
-          border: 'rgba(99,102,241,0.3)',
-        },
-      },
-      opacity: {
-        '6':  '0.06',
-        '8':  '0.08',
-        '12': '0.12',
-      },
-      backdropBlur: {
-        xs: '2px',
-      },
-      animation: {
-        'pulse-slow': 'pulse 2.5s cubic-bezier(0.4, 0, 0.6, 1) infinite',
-        'fade-in': 'fadeIn 0.2s ease-out',
-        'slide-up': 'slideUp 0.25s ease-out',
-      },
-      keyframes: {
-        fadeIn: { '0%': { opacity: '0' }, '100%': { opacity: '1' } },
-        slideUp: { '0%': { transform: 'translateY(8px)', opacity: '0' }, '100%': { transform: 'translateY(0)', opacity: '1' } },
+        ink: { 700: '#1B2760', 800: '#111B4D', 900: '#0A1238', 950: '#060B26' },
+        canvas: '#F3F6FD',
       },
       boxShadow: {
-        'glass': '0 4px 24px rgba(0,0,0,0.4), inset 0 1px 0 rgba(255,255,255,0.05)',
-        'glow': '0 0 20px rgba(99,102,241,0.25)',
-        'glow-sm': '0 0 10px rgba(99,102,241,0.2)',
+        soft: '0 1px 2px rgba(17,27,77,.05), 0 6px 20px -8px rgba(17,27,77,.12)',
+        lift: '0 18px 40px -18px rgba(28,64,188,.35)',
+        glass: 'inset 0 1px 0 rgba(255,255,255,.25), 0 20px 40px -20px rgba(6,11,38,.5)',
       },
+      keyframes: {
+        rise: { '0%': { opacity: '0', transform: 'translateY(10px)' }, '100%': { opacity: '1', transform: 'translateY(0)' } },
+      },
+      animation: { rise: 'rise .35s cubic-bezier(.2,.7,.3,1) both' },
     },
   },
   plugins: [],

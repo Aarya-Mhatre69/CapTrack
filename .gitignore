@@ -9,3 +9,6 @@ frontend/build/
 *.env.local
 backend/uploads/*
 !backend/uploads/.gitkeep
+
+# Local assistant settings
+.claude/settings.local.json
