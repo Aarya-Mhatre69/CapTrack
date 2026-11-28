@@ -32,7 +32,13 @@ One shared record for students, mentors and coordinators, from team registration
 
 ## 🌐 Live demo
 
-**Not deployed yet.** The project is ready for Vercel: follow [Deploy on Vercel](#option-b-vercel-public-demo), then put the link here.
+| | |
+|---|---|
+| 🎬 **Video demo** | [Watch the 42-second walkthrough](docs/media/captrack-demo.mp4) |
+| 🔗 **Live website** | Deployment pending. See [Deploy on Vercel](#option-b-vercel-public-demo). |
+| 🔑 **Demo logins** | Password `Demo@1234`: student team `2026001`, mentor `mentor@demo.edu`, coordinator `coordinator@demo.edu` |
+
+The logins work on a demo installation that has the [demo data](#4-load-the-demo-data).
 
 ---
 
@@ -116,12 +122,10 @@ Keep a few GB of disk space free.
 ### 1. Clone and install
 
 ```bash
-git clone -b captrack-v2 https://github.com/Aarya-Mhatre69/CapTrack.git
+git clone https://github.com/Aarya-Mhatre69/CapTrack.git
 cd CapTrack
 npm run install:all
 ```
-
-> `-b captrack-v2` selects the current version. Once that branch is merged into `main`, you can leave it out.
 
 ### 2. Start MongoDB
 
@@ -275,8 +279,8 @@ The repo includes [`vercel.json`](vercel.json) and a serverless entry at [`api/i
    ```
 
    Close that terminal afterwards, so the setting does not linger.
-4. **Link the project:** from the repo root, run `vercel login`, then `vercel link`.
-5. **Add environment variables** in the Vercel dashboard (Project → Settings → Environment Variables):
+4. **Import the repository** on [vercel.com/new](https://vercel.com/new). Keep **Root Directory** as the repository root and, if asked for an Application Preset, choose **Other**. This is one project: do not use "Import single project" on `backend` or `frontend`. A "multi-service" prompt means the branch being imported has no `vercel.json`.
+5. **Add environment variables** on that screen (or later under Project → Settings → Environment Variables). Do not import your local `backend/.env`:
 
    | Name | Value |
    |---|---|
@@ -287,7 +291,7 @@ The repo includes [`vercel.json`](vercel.json) and a serverless entry at [`api/i
    | `DEMO_MODE` | `true` |
    | `REACT_APP_DEMO` | `true` |
 
-6. **Deploy:** `vercel --prod`. Open the link, try a demo login, then add the link to [Live demo](#-live-demo).
+6. **Deploy.** Open the link, try a demo login, then add the link to [Live demo](#-live-demo).
 
 Rate limits are counted per serverless instance on Vercel, so they are weaker there than on a single server.
 
