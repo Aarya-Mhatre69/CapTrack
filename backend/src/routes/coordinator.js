@@ -1,5 +1,3 @@
-const router = require('express').Router();
-const { authenticate, requireRole } = require('../middleware/auth');
 const Team = require('../models/Team');
 const User = require('../models/User');
 const Milestone = require('../models/Milestone');
@@ -7,619 +5,316 @@ const Submission = require('../models/Submission');
 const Feedback = require('../models/Feedback');
 const Announcement = require('../models/Announcement');
 const AuditLog = require('../models/AuditLog');
-const PhaseConfig = require('../models/PhaseConfig');
-const Task = require('../models/Task');
+const Rubric = require('../models/Rubric');
+const Evaluation = require('../models/Evaluation');
 const logAction = require('../utils/auditLog');
+const notify = require('../utils/notify');
+const s = require('../utils/serialize');
+const analytics = require('../utils/analytics');
+const { safeRouter, fail } = require('../utils/http');
+const { authenticate, requireRole } = require('../middleware/auth');
 const { validate, schemas } = require('../middleware/validate');
-const Comment = require('../models/Comment');
+const { generatePassword, setPassword } = require('../utils/accounts');
+const { loadConfig, phaseResponse } = require('../utils/phase');
+const { endOfDay } = require('../utils/dates');
 
+const router = safeRouter();
 router.use(authenticate, requireRole('COORDINATOR'));
 
-// ─── Overview stats ───────────────────────────────────────────────────────────
-router.get('/overview', async (req, res) => {
-  try {
-    const [totalTeams, activeTeams, pendingTeams, totalMentors, milestones, subIds, reviewedSubIds] = await Promise.all([
-      Team.countDocuments(),
-      Team.countDocuments({ status: 'ACTIVE' }),
-      Team.countDocuments({ status: { $in: ['PENDING', 'MENTOR_APPROVED'] } }),
-      User.countDocuments({ role: 'mentor' }),
-      Milestone.find().select('status'),
-      Submission.distinct('_id'),
-      Feedback.distinct('submissionId', { submissionId: { $ne: null } }),
-    ]);
-
-    const reviewedSet = new Set(reviewedSubIds.map(id => id.toString()));
-    const pendingReviews = subIds.filter(id => !reviewedSet.has(id.toString())).length;
-    const approvedMilestones = milestones.filter(m => m.status === 'APPROVED').length;
-
-    res.json({
-      totalTeams, activeTeams, pendingTeams,
-      totalMentors,
-      totalMilestones: milestones.length,
-      approvedMilestones,
-      pendingReviews,
-    });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Server error' });
-  }
+const record = (req, action, targetType, target, targetName, details) => logAction({
+  action, performedByName: req.auth.name, performedBy: req.auth.id,
+  targetType, targetId: target?._id, targetName, details,
 });
 
-// ─── Teams ────────────────────────────────────────────────────────────────────
+async function findTeam(id) {
+  const team = await Team.findById(id);
+  if (!team) fail(404, 'Team not found');
+  return team;
+}
+
+router.get('/overview', async (req, res) => res.json(await analytics()));
+
+// ─── Teams and the approval state machine ────────────────────────────────────
 router.get('/teams', async (req, res) => {
-  try {
-    const teams = await Team.find().populate('mentorId', 'id name email').sort({ createdAt: 1 });
-    const teamIds = teams.map(t => t._id);
-
-    const [milestones, submissions] = await Promise.all([
-      Milestone.find({ teamId: { $in: teamIds } }).select('teamId status'),
-      Submission.find({ teamId: { $in: teamIds } }).select('teamId'),
-    ]);
-
-    res.json(teams.map(t => {
-      const tid = t._id.toString();
-      return {
-        id: t._id,
-        teamCode: t.teamUniqueId,
-        teamUniqueId: t.teamUniqueId,
-        rollNumber: t.rollNumber,
-        leader: t.leader,
-        leaderName: t.leader.name,
-        members: t.members,
-        memberNames: t.members.map(m => m.name),
-        projectTitle: t.projectTitle,
-        projectDescription: t.projectDescription,
-        project: t.projectTitle ? { title: t.projectTitle, description: t.projectDescription } : null,
-        mentor: t.mentorId ? { id: t.mentorId._id, name: t.mentorId.name, email: t.mentorId.email } : null,
-        mentorId: t.mentorId?._id || null,
-        type: t.type,
-        remark: t.remark,
-        status: t.status,
-        rejectionReason: t.rejectionReason,
-        createdAt: t.createdAt,
-        milestones: milestones.filter(m => m.teamId.toString() === tid).map(m => ({ id: m._id, status: m.status })),
-        submissions: submissions.filter(s => s.teamId.toString() === tid).map(s => ({ id: s._id })),
-      };
-    }));
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Server error' });
-  }
+  const teams = await Team.find().populate('mentorId requestedMentorId', 'name email department').sort({ createdAt: 1 });
+  const milestones = await Milestone.find().select('teamId status');
+  const counts = milestones.reduce((map, m) => {
+    const c = map[m.teamId] || (map[m.teamId] = { total: 0, approved: 0 });
+    c.total += 1;
+    if (m.status === 'APPROVED') c.approved += 1;
+    return map;
+  }, {});
+  res.json(teams.map(t => ({ ...s.team(t), milestoneCounts: counts[t._id] || { total: 0, approved: 0 } })));
 });
 
-// Teams awaiting coordinator activation (mentor approved)
 router.get('/pending-teams', async (req, res) => {
-  try {
-    const teams = await Team.find({ status: 'MENTOR_APPROVED' })
-      .populate('mentorId', 'id name email')
-      .sort({ mentorApprovedAt: 1 });
-    res.json(teams.map(t => ({
-      id: t._id,
-      teamCode: t.teamUniqueId,
-      leaderName: t.leader.name,
-      leader: t.leader,
-      members: t.members,
-      type: t.type,
-      mentor: t.mentorId ? { id: t.mentorId._id, name: t.mentorId.name, email: t.mentorId.email } : null,
-      mentorApprovedAt: t.mentorApprovedAt,
-      createdAt: t.createdAt,
-    })));
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Server error' });
-  }
+  const teams = await Team.find({ status: 'MENTOR_APPROVED' }).populate('mentorId', 'name email department').sort({ mentorApprovedAt: 1 });
+  res.json(teams.map(s.team));
 });
 
-// Activate a team (final coordinator approval)
 router.post('/teams/:id/activate', async (req, res) => {
-  try {
-    const team = await Team.findOne({ _id: req.params.id, status: 'MENTOR_APPROVED' });
-    if (!team) return res.status(404).json({ error: 'Team not found or not ready for activation' });
-
-    team.status = 'ACTIVE';
-    team.coordinatorActivatedAt = new Date();
-    await team.save();
-
-    await logAction({
-      action: 'TEAM_COORDINATOR_ACTIVATED',
-      performedByName: req.auth.name,
-      performedBy: req.auth.id,
-      targetType: 'team',
-      targetId: team._id,
-      targetName: team.teamUniqueId,
-      details: `Team ${team.teamUniqueId} activated by coordinator ${req.auth.name}`,
-    });
-
-    res.json({ id: team._id, status: team.status });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Server error' });
-  }
+  const team = await Team.findOneAndUpdate(
+    { _id: req.params.id, status: 'MENTOR_APPROVED', mentorId: { $ne: null } },
+    { status: 'ACTIVE', coordinatorActivatedAt: new Date() },
+    { new: true },
+  );
+  if (!team) fail(409, 'This team is not waiting for activation');
+  await record(req, 'TEAM_COORDINATOR_ACTIVATED', 'team', team, team.teamUniqueId);
+  await notify(team._id, { title: 'Your team is active', body: 'The full workspace is now open.', link: '/student' });
+  await notify(team.mentorId, { title: `Team ${team.teamUniqueId} is now active`, link: '/mentor/teams' });
+  res.json(s.team(team));
 });
 
-// Reject a team at coordinator level
-router.post('/teams/:id/reject', async (req, res) => {
-  const { reason } = req.body;
-  try {
-    const team = await Team.findById(req.params.id);
-    if (!team) return res.status(404).json({ error: 'Team not found' });
-
-    team.status = 'REJECTED';
-    team.rejectionReason = reason?.trim() || 'Rejected by coordinator';
-    await team.save();
-
-    await logAction({
-      action: 'TEAM_COORDINATOR_REJECTED',
-      performedByName: req.auth.name,
-      performedBy: req.auth.id,
-      targetType: 'team',
-      targetId: team._id,
-      targetName: team.teamUniqueId,
-      details: reason?.trim() || 'No reason provided',
-    });
-
-    res.json({ id: team._id, status: team.status });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Server error' });
-  }
+router.post('/teams/:id/reject', validate(schemas.reason), async (req, res) => {
+  const reason = req.body.reason || 'Rejected by coordinator';
+  const team = await Team.findOneAndUpdate(
+    { _id: req.params.id, status: { $in: ['PENDING', 'MENTOR_APPROVED'] } },
+    { status: 'REJECTED', rejectionReason: reason, mentorId: null, mentorApprovedAt: null },
+    { new: true },
+  );
+  if (!team) fail(409, 'Only a team that is still being approved can be rejected. Revoke an active team instead.');
+  await record(req, 'TEAM_COORDINATOR_REJECTED', 'team', team, team.teamUniqueId, reason);
+  await notify(team._id, { title: 'Your registration needs changes', body: reason, link: '/student' });
+  res.json(s.team(team));
 });
 
-// Revoke active status (send back to pending)
-router.post('/teams/:id/revoke', async (req, res) => {
-  const { reason } = req.body;
-  try {
-    const team = await Team.findById(req.params.id);
-    if (!team) return res.status(404).json({ error: 'Team not found' });
-
-    const prevStatus = team.status;
-    team.status = 'PENDING';
-    team.rejectionReason = null;
-    team.mentorApprovedAt = null;
-    team.coordinatorActivatedAt = null;
-    await team.save();
-
-    await logAction({
-      action: 'TEAM_STATUS_REVOKED',
-      performedByName: req.auth.name,
-      performedBy: req.auth.id,
-      targetType: 'team',
-      targetId: team._id,
-      targetName: team.teamUniqueId,
-      details: `Status revoked from ${prevStatus} to PENDING. Reason: ${reason?.trim() || 'None'}`,
-    });
-
-    res.json({ id: team._id, status: team.status });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Server error' });
-  }
+// Sends an active team back through approval. Its work is kept.
+router.post('/teams/:id/revoke', validate(schemas.reason), async (req, res) => {
+  const team = await findTeam(req.params.id);
+  if (team.status !== 'ACTIVE') fail(409, 'Only an active team can be revoked');
+  const reason = req.body.reason || 'Revoked by coordinator';
+  const mentorId = team.mentorId;
+  Object.assign(team, {
+    status: 'PENDING', requestedMentorId: mentorId, mentorId: null,
+    rejectionReason: reason, mentorApprovedAt: null, coordinatorActivatedAt: null,
+  });
+  await team.save();
+  await record(req, 'TEAM_STATUS_REVOKED', 'team', team, team.teamUniqueId, reason);
+  await notify(team._id, { title: 'Your team was sent back for approval', body: reason, link: '/student' });
+  await notify(mentorId, { title: `Team ${team.teamUniqueId} needs your approval again`, body: reason, link: '/mentor/approvals' });
+  res.json(s.team(team));
 });
 
-// Update team remark/type
-router.put('/teams/:id/remark', async (req, res) => {
-  const { remark } = req.body;
-  if (!remark?.trim()) return res.status(400).json({ error: 'remark is required' });
-  try {
-    const team = await Team.findByIdAndUpdate(
-      req.params.id,
-      { remark: remark.trim(), type: ['Internal', 'External'].includes(remark.trim()) ? remark.trim() : 'Internal' },
-      { new: true }
-    );
-    if (!team) return res.status(404).json({ error: 'Team not found' });
-    res.json({ id: team._id, remark: team.remark, type: team.type });
-  } catch {
-    res.status(500).json({ error: 'Server error' });
+router.post('/teams/:id/force-assign', validate(schemas.assign), async (req, res) => {
+  const team = await findTeam(req.params.id);
+  const mentorId = req.body.mentorId || null;
+  if (team.status === 'REJECTED') fail(409, 'A rejected team must resubmit before it can be assigned');
+  if (team.status === 'ACTIVE' && !mentorId) fail(409, 'An active team must keep a mentor. Choose another one, or revoke the team.');
+
+  let mentor = null;
+  if (mentorId) {
+    mentor = await User.findOne({ _id: mentorId, role: 'mentor', approved: { $ne: false }, disabled: { $ne: true } });
+    if (!mentor) fail(400, 'That mentor is not available');
   }
+  const previous = team.mentorId ? await User.findById(team.mentorId).select('name') : null;
+
+  team.requestedMentorId = mentorId;
+  if (team.status === 'PENDING') {
+    team.mentorId = null; // the new mentor still has to accept
+  } else {
+    team.mentorId = mentorId;
+    if (!mentorId) { team.status = 'PENDING'; team.mentorApprovedAt = null; }
+  }
+  await team.save();
+
+  await record(req, 'MENTOR_FORCE_REASSIGNED', 'team', team, team.teamUniqueId,
+    `From ${previous?.name || 'none'} to ${mentor?.name || 'none'}`);
+  await notify(mentorId, {
+    title: `Team ${team.teamUniqueId} was assigned to you`,
+    link: team.status === 'PENDING' ? '/mentor/approvals' : '/mentor/teams',
+  });
+  await notify(team._id, { title: mentor ? `${mentor.name} is now your mentor` : 'Your mentor was unassigned', link: '/student' });
+  await team.populate('mentorId requestedMentorId', 'name email department');
+  res.json(s.team(team));
 });
 
-// Force reassign mentor (override)
-router.post('/teams/:id/force-assign', async (req, res) => {
-  const { mentorId } = req.body;
-  try {
-    const team = await Team.findById(req.params.id);
-    if (!team) return res.status(404).json({ error: 'Team not found' });
-
-    const previousMentor = team.mentorId;
-
-    if (mentorId) {
-      const mentor = await User.findOne({ _id: mentorId, role: 'mentor' });
-      if (!mentor) return res.status(400).json({ error: 'Mentor not found' });
-    }
-
-    team.mentorId = mentorId || null;
-    if (mentorId) team.requestedMentorId = mentorId;
-    await team.save();
-
-    await logAction({
-      action: 'MENTOR_FORCE_REASSIGNED',
-      performedByName: req.auth.name,
-      performedBy: req.auth.id,
-      targetType: 'team',
-      targetId: team._id,
-      targetName: team.teamUniqueId,
-      details: `Previous mentor: ${previousMentor || 'none'}. New mentor: ${mentorId || 'none'}`,
-    });
-
-    const updated = await Team.findById(team._id).populate('mentorId', 'id name email');
-    res.json({
-      id: updated._id,
-      teamCode: updated.teamUniqueId,
-      mentor: updated.mentorId ? { id: updated.mentorId._id, name: updated.mentorId.name, email: updated.mentorId.email } : null,
-    });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Server error' });
-  }
+router.post('/teams/:id/reset-password', async (req, res) => {
+  const team = await findTeam(req.params.id);
+  const password = generatePassword();
+  await setPassword(team, 'teamPassword', password);
+  await record(req, 'TEAM_PASSWORD_RESET', 'team', team, team.teamUniqueId);
+  res.json({ teamCode: team.teamUniqueId, password });
 });
 
-// View kanban for any team
-router.get('/teams/:teamId/kanban', async (req, res) => {
-  try {
-    const tasks = await Task.find({ teamId: req.params.teamId }).sort({ order: 1, createdAt: 1 });
-    res.json(tasks.map(taskToResponse));
-  } catch {
-    res.status(500).json({ error: 'Server error' });
-  }
-});
-
-// ─── Mentors ──────────────────────────────────────────────────────────────────
+// ─── Mentors ─────────────────────────────────────────────────────────────────
 router.get('/mentors', async (req, res) => {
-  try {
-    const mentors = await User.find({ role: 'mentor' }).select('-password');
-    const assignedCounts = await Team.aggregate([
-      { $match: { mentorId: { $ne: null } } },
-      { $group: { _id: '$mentorId', count: { $sum: 1 } } },
-    ]);
-    const countMap = {};
-    assignedCounts.forEach(a => { countMap[a._id.toString()] = a.count; });
-
-    res.json(mentors.map(m => ({
-      id: m._id,
-      name: m.name,
-      email: m.email,
-      department: m.department,
-      expertise: m.expertise,
-      _count: { assignedTeams: countMap[m._id.toString()] || 0 },
-    })));
-  } catch {
-    res.status(500).json({ error: 'Server error' });
-  }
+  const [mentors, teams] = await Promise.all([
+    User.find({ role: 'mentor' }).select('-password').sort({ name: 1 }),
+    Team.find({ mentorId: { $ne: null }, status: { $in: ['ACTIVE', 'MENTOR_APPROVED'] } }).select('mentorId'),
+  ]);
+  const load = teams.reduce((map, t) => ({ ...map, [t.mentorId]: (map[t.mentorId] || 0) + 1 }), {});
+  res.json(mentors.map(m => ({
+    ...s.user(m), approved: m.approved !== false, disabled: !!m.disabled,
+    maxTeams: m.maxTeams, assignedTeams: load[m._id] || 0,
+  })));
 });
 
-// Assign mentor (non-force, standard)
-router.post('/assign', async (req, res) => {
-  const { teamId, mentorId } = req.body;
-  if (!teamId) return res.status(400).json({ error: 'teamId required' });
-  try {
-    const team = await Team.findByIdAndUpdate(
-      teamId,
-      { mentorId: mentorId || null },
-      { new: true }
-    ).populate('mentorId', 'id name email');
+async function findMentor(id) {
+  const mentor = await User.findOne({ _id: id, role: 'mentor' });
+  if (!mentor) fail(404, 'Mentor not found');
+  return mentor;
+}
 
-    if (!team) return res.status(404).json({ error: 'Team not found' });
-
-    await logAction({
-      action: 'MENTOR_ASSIGNED',
-      performedByName: req.auth.name,
-      performedBy: req.auth.id,
-      targetType: 'team',
-      targetId: team._id,
-      targetName: team.teamUniqueId,
-      details: `Mentor assigned: ${mentorId || 'none'}`,
-    });
-
-    res.json({
-      id: team._id,
-      teamCode: team.teamUniqueId,
-      mentor: team.mentorId ? { id: team.mentorId._id, name: team.mentorId.name, email: team.mentorId.email } : null,
-    });
-  } catch {
-    res.status(500).json({ error: 'Server error' });
-  }
+router.put('/mentors/:id', validate(schemas.mentorSettings), async (req, res) => {
+  const mentor = await findMentor(req.params.id);
+  Object.assign(mentor, req.body);
+  if (req.body.disabled) mentor.tokenVersion += 1;
+  await mentor.save();
+  await record(req, 'MENTOR_UPDATED', 'user', mentor, mentor.name, JSON.stringify(req.body));
+  res.json({ ok: true });
 });
 
-// ─── Milestones ───────────────────────────────────────────────────────────────
+router.post('/mentors/:id/reset-password', async (req, res) => {
+  const mentor = await findMentor(req.params.id);
+  const password = generatePassword();
+  await setPassword(mentor, 'password', password);
+  await record(req, 'MENTOR_PASSWORD_RESET', 'user', mentor, mentor.name);
+  res.json({ email: mentor.email, password });
+});
+
+// ─── Milestones ──────────────────────────────────────────────────────────────
 router.get('/milestones', async (req, res) => {
-  try {
-    const milestones = await Milestone.find()
-      .populate({
-        path: 'teamId',
-        select: 'id teamUniqueId leader projectTitle mentorId',
-        populate: { path: 'mentorId', select: 'name' },
-      })
-      .sort({ deadline: 1 });
-
-    const msIds = milestones.map(m => m._id);
-    const feedbacks = await Feedback.find({ milestoneId: { $in: msIds } })
-      .populate('mentorId', 'name')
-      .sort({ createdAt: -1 });
-
-    const fbByMs = {};
-    feedbacks.forEach(f => {
-      const key = f.milestoneId.toString();
-      if (!fbByMs[key]) fbByMs[key] = [];
-      fbByMs[key].push(f);
-    });
-
-    res.json(milestones.map(m => ({
-      id: m._id,
-      title: m.title,
-      deadline: m.deadline,
-      status: m.status,
-      teamId: m.teamId?._id,
-      createdAt: m.createdAt,
-      team: m.teamId ? {
-        id: m.teamId._id,
-        teamCode: m.teamId.teamUniqueId,
-        leaderName: m.teamId.leader?.name,
-        projectTitle: m.teamId.projectTitle || null,
-        mentorName: m.teamId.mentorId?.name || null,
-      } : null,
-      reviews: (fbByMs[m._id.toString()] || []).slice(0, 1).map(f => ({
-        id: f._id,
-        comment: f.comment,
-        mentor: { name: f.mentorId?.name },
-      })),
-    })));
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Server error' });
-  }
+  const milestones = await Milestone.find()
+    .populate({ path: 'teamId', select: 'teamUniqueId leader mentorId', populate: { path: 'mentorId', select: 'name' } })
+    .sort({ deadline: 1 });
+  res.json(milestones.map(m => ({
+    ...s.milestone(m),
+    team: m.teamId ? { id: m.teamId._id, teamCode: m.teamId.teamUniqueId, leaderName: m.teamId.leader.name, mentorName: m.teamId.mentorId?.name || null } : null,
+  })));
 });
 
-router.post('/milestones', async (req, res) => {
-  const { title, deadline, teamId, teamIds } = req.body;
-  if (!title?.trim() || !deadline) return res.status(400).json({ error: 'title and deadline required' });
+const longDate = d => new Date(d).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' });
 
-  const targets = teamIds?.length ? teamIds : teamId ? [teamId] : [];
-  if (!targets.length) return res.status(400).json({ error: 'teamId or teamIds required' });
+function parseDeadline(value) {
+  const d = new Date(`${value}T12:00:00+05:30`);
+  if (Number.isNaN(d.getTime())) fail(422, 'That deadline is not a valid date');
+  return endOfDay(d);
+}
 
-  try {
-    const created = await Promise.all(
-      targets.map(tid =>
-        Milestone.create({ title: title.trim(), deadline: new Date(deadline), teamId: tid, setBy: req.auth.id })
-      )
-    );
+router.post('/milestones', validate(schemas.milestoneCreate), async (req, res) => {
+  const { title, description, deadline, teamIds } = req.body;
+  const due = parseDeadline(deadline);
+  const valid = await Team.countDocuments({ _id: { $in: teamIds }, status: 'ACTIVE' });
+  if (valid !== teamIds.length) fail(422, 'Milestones can only be set for active teams');
 
-    await logAction({
-      action: 'MILESTONE_CREATED',
-      performedByName: req.auth.name,
-      performedBy: req.auth.id,
-      targetType: 'milestone',
-      targetId: created[0]._id,
-      targetName: title.trim(),
-      details: `Created for ${targets.length} team(s). Deadline: ${deadline}`,
-    });
-
-    res.status(201).json(created.map(m => ({
-      id: m._id, title: m.title, deadline: m.deadline, status: m.status, teamId: m.teamId, createdAt: m.createdAt,
-    })));
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Server error' });
-  }
+  const created = await Milestone.insertMany(teamIds.map(teamId => ({ title, description, deadline: due, teamId, setBy: req.auth.id })));
+  await record(req, 'MILESTONE_CREATED', 'milestone', created[0], title, `For ${teamIds.length} team(s), due ${deadline}`);
+  await notify(teamIds, { title: `New milestone: ${title}`, body: `Due ${longDate(due)}`, link: '/student/calendar' });
+  res.status(201).json(created.map(m => s.milestone(m)));
 });
 
-router.put('/milestones/:id', async (req, res) => {
-  const { title, deadline, status } = req.body;
-  try {
-    const update = {};
-    if (title?.trim()) update.title = title.trim();
-    if (deadline) update.deadline = new Date(deadline);
-    if (status) update.status = status;
-
-    const milestone = await Milestone.findByIdAndUpdate(req.params.id, update, { new: true });
-    if (!milestone) return res.status(404).json({ error: 'Not found' });
-
-    if (deadline) {
-      await logAction({
-        action: 'DEADLINE_EXTENDED',
-        performedByName: req.auth.name,
-        performedBy: req.auth.id,
-        targetType: 'milestone',
-        targetId: milestone._id,
-        targetName: milestone.title,
-        details: `New deadline: ${deadline}`,
-      });
-    }
-
-    res.json({ id: milestone._id, title: milestone.title, deadline: milestone.deadline, status: milestone.status });
-  } catch {
-    res.status(500).json({ error: 'Server error' });
+router.put('/milestones/:id', validate(schemas.milestoneUpdate), async (req, res) => {
+  const milestone = await Milestone.findById(req.params.id);
+  if (!milestone) fail(404, 'Milestone not found');
+  const { deadline, ...rest } = req.body;
+  Object.assign(milestone, rest);
+  if (deadline) milestone.deadline = parseDeadline(deadline);
+  await milestone.save();
+  await record(req, deadline ? 'DEADLINE_CHANGED' : 'MILESTONE_UPDATED', 'milestone', milestone, milestone.title, JSON.stringify(req.body));
+  if (deadline) {
+    await notify(milestone.teamId, { title: `Deadline changed: ${milestone.title}`, body: `Now due ${longDate(milestone.deadline)}`, link: '/student/calendar' });
   }
+  res.json(s.milestone(milestone));
 });
 
 router.delete('/milestones/:id', async (req, res) => {
-  try {
-    const milestone = await Milestone.findById(req.params.id);
-    await Feedback.deleteMany({ milestoneId: req.params.id });
-    await Milestone.findByIdAndDelete(req.params.id);
-
-    if (milestone) {
-      await logAction({
-        action: 'MILESTONE_DELETED',
-        performedByName: req.auth.name,
-        performedBy: req.auth.id,
-        targetType: 'milestone',
-        targetId: milestone._id,
-        targetName: milestone.title,
-      });
-    }
-
-    res.json({ message: 'Deleted' });
-  } catch {
-    res.status(500).json({ error: 'Server error' });
-  }
+  const milestone = await Milestone.findById(req.params.id);
+  if (!milestone) fail(404, 'Milestone not found');
+  // Work already recorded against a milestone is part of the academic record.
+  const hasWork = await Submission.exists({ milestoneId: milestone._id }) || await Feedback.exists({ milestoneId: milestone._id });
+  if (hasWork) fail(409, 'This milestone has submissions or feedback, so it cannot be deleted');
+  await milestone.deleteOne();
+  await record(req, 'MILESTONE_DELETED', 'milestone', milestone, milestone.title);
+  res.json({ ok: true });
 });
 
-// ─── Announcements ────────────────────────────────────────────────────────────
-router.get('/announcements', async (req, res) => {
-  try {
-    const announcements = await Announcement.find().populate('postedBy', 'name').sort({ createdAt: -1 });
-    res.json(announcements.map(announcementToResponse));
-  } catch {
-    res.status(500).json({ error: 'Server error' });
-  }
-});
-
-router.post('/announcements', validate(schemas.announcementCreate), async (req, res) => {
-  const { title, content, priority } = req.body;
-  if (!title?.trim() || !content?.trim()) return res.status(400).json({ error: 'title and content required' });
-  try {
-    const validPriority = ['NORMAL', 'HIGH', 'BROADCAST'].includes(priority) ? priority : 'NORMAL';
-    const a = await Announcement.create({
-      title: title.trim(),
-      content: content.trim(),
-      postedBy: req.auth.id,
-      priority: validPriority,
-    });
-    await a.populate('postedBy', 'name');
-
-    await logAction({
-      action: 'ANNOUNCEMENT_CREATED',
-      performedByName: req.auth.name,
-      performedBy: req.auth.id,
-      targetType: 'announcement',
-      targetId: a._id,
-      targetName: title.trim(),
-      details: `Priority: ${validPriority}`,
-    });
-
-    res.status(201).json(announcementToResponse(a));
-  } catch {
-    res.status(500).json({ error: 'Server error' });
-  }
+// ─── Announcements and phase ─────────────────────────────────────────────────
+router.post('/announcements', validate(schemas.announcement), async (req, res) => {
+  const a = await Announcement.create({ ...req.body, postedBy: req.auth.id });
+  await a.populate('postedBy', 'name');
+  await record(req, 'ANNOUNCEMENT_CREATED', 'announcement', a, a.title, `Priority: ${a.priority}`);
+  res.status(201).json(s.announcement(a));
 });
 
 router.delete('/announcements/:id', async (req, res) => {
-  try {
-    await Announcement.findByIdAndDelete(req.params.id);
-    res.json({ message: 'Deleted' });
-  } catch {
-    res.status(500).json({ error: 'Server error' });
-  }
+  const a = await Announcement.findByIdAndDelete(req.params.id);
+  if (!a) fail(404, 'Announcement not found');
+  await record(req, 'ANNOUNCEMENT_DELETED', 'announcement', a, a.title);
+  res.json({ ok: true });
 });
 
-// ─── Phase Config ─────────────────────────────────────────────────────────────
-const DEFAULT_PHASES = [
-  { number: 0, name: 'Pre-Launch', description: 'System is in setup mode. Teams are registering.' },
-  { number: 1, name: 'Phase 1 – Synopsis', description: 'Teams submit project synopsis documents.' },
-  { number: 2, name: 'Phase 2 – Mid-Term', description: 'Mid-term review and progress evaluation.' },
-  { number: 3, name: 'Phase 3 – Final', description: 'Final submissions and presentations.' },
-];
-
-router.get('/phase', async (req, res) => {
-  try {
-    let config = await PhaseConfig.findOne();
-    if (!config) {
-      config = await PhaseConfig.create({ currentPhase: 0, phases: DEFAULT_PHASES });
-    }
-    res.json({
-      currentPhase: config.currentPhase,
-      phases: config.phases,
-      updatedAt: config.updatedAt,
-    });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Server error' });
-  }
+router.put('/phase', validate(schemas.phase), async (req, res) => {
+  const config = await loadConfig();
+  const previous = config.currentPhase;
+  config.currentPhase = req.body.currentPhase;
+  config.updatedBy = req.auth.id;
+  await config.save();
+  await record(req, 'PHASE_CHANGED', 'phase', null, null, `From ${previous} to ${config.currentPhase}`);
+  res.json(phaseResponse(config));
 });
 
-router.put('/phase', validate(schemas.phaseUpdate), async (req, res) => {
-  const { currentPhase, phases } = req.body;
-  if (currentPhase === undefined || currentPhase < 0 || currentPhase > 3) {
-    return res.status(400).json({ error: 'currentPhase must be 0–3' });
-  }
-  try {
-    let config = await PhaseConfig.findOne();
-    if (!config) {
-      config = new PhaseConfig({ phases: DEFAULT_PHASES });
-    }
-
-    const previousPhase = config.currentPhase;
-    config.currentPhase = currentPhase;
-    if (phases && Array.isArray(phases)) config.phases = phases;
-    config.updatedBy = req.auth.id;
-    await config.save();
-
-    await logAction({
-      action: 'PHASE_CHANGED',
-      performedByName: req.auth.name,
-      performedBy: req.auth.id,
-      targetType: 'phase',
-      details: `Phase changed from ${previousPhase} to ${currentPhase}`,
-    });
-
-    res.json({ currentPhase: config.currentPhase, phases: config.phases, updatedAt: config.updatedAt });
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Server error' });
-  }
+// ─── Review rubrics and marks ────────────────────────────────────────────────
+router.post('/rubrics', validate(schemas.rubric), async (req, res) => {
+  const rubric = await Rubric.create(req.body);
+  await record(req, 'RUBRIC_CREATED', 'rubric', rubric, rubric.name);
+  res.status(201).json(s.rubric(rubric));
 });
 
-// ─── Audit Log ────────────────────────────────────────────────────────────────
-router.get('/submissions/:id/comments', async (req, res) => {
-  try {
-    const comments = await Comment.find({ submissionId: req.params.id }).sort({ createdAt: 1 });
-    res.json(comments.map(c => ({ id: c._id, body: c.body, authorName: c.authorName, authorType: c.authorType, createdAt: c.createdAt })));
-  } catch { res.status(500).json({ error: 'Server error' }); }
+router.put('/rubrics/:id', validate(schemas.rubric), async (req, res) => {
+  const rubric = await Rubric.findById(req.params.id);
+  if (!rubric) fail(404, 'Rubric not found');
+  // Existing evaluations keep their own snapshot of the criteria.
+  Object.assign(rubric, req.body);
+  await rubric.save();
+  await record(req, 'RUBRIC_UPDATED', 'rubric', rubric, rubric.name, rubric.open ? 'Marking open' : 'Marking closed');
+  res.json(s.rubric(rubric));
 });
 
+router.delete('/rubrics/:id', async (req, res) => {
+  if (await Evaluation.exists({ rubricId: req.params.id })) fail(409, 'Marks exist for this review. Close marking instead of deleting it.');
+  const rubric = await Rubric.findByIdAndDelete(req.params.id);
+  if (!rubric) fail(404, 'Rubric not found');
+  await record(req, 'RUBRIC_DELETED', 'rubric', rubric, rubric.name);
+  res.json({ ok: true });
+});
+
+router.get('/evaluations', async (req, res) => {
+  const list = await Evaluation.find().populate('teamId', 'teamUniqueId leader').sort({ updatedAt: -1 });
+  res.json(list.filter(e => e.teamId).map(e => ({
+    ...s.evaluation(e), teamId: e.teamId._id, teamCode: e.teamId.teamUniqueId, leaderName: e.teamId.leader.name,
+  })));
+});
+
+router.post('/evaluations/:id/reopen', async (req, res) => {
+  const evaluation = await Evaluation.findById(req.params.id);
+  if (!evaluation) fail(404, 'Evaluation not found');
+  evaluation.published = false;
+  await evaluation.save();
+  const team = await findTeam(evaluation.teamId);
+  await record(req, 'MARKS_REOPENED', 'evaluation', evaluation, team.teamUniqueId, evaluation.rubricName);
+  await notify(team.mentorId, { title: `Marks reopened: ${evaluation.rubricName}`, body: `Team ${team.teamUniqueId}`, link: '/mentor/marks' });
+  res.json(s.evaluation(evaluation));
+});
+
+// ─── Audit log ───────────────────────────────────────────────────────────────
 router.get('/audit-log', async (req, res) => {
-  try {
-    const page = Math.max(1, parseInt(req.query.page) || 1);
-    const limit = Math.min(parseInt(req.query.limit) || 50, 200);
-    const skip = (page - 1) * limit;
-    const [total, logs] = await Promise.all([
-      AuditLog.countDocuments(),
-      AuditLog.find().sort({ createdAt: -1 }).skip(skip).limit(limit),
-    ]);
-    res.json({
-      data: logs.map(l => ({
-        id: l._id,
-        action: l.action,
-        performedByName: l.performedByName,
-        targetType: l.targetType,
-        targetName: l.targetName,
-        details: l.details,
-        createdAt: l.createdAt,
-      })),
-      total,
-      page,
-      totalPages: Math.ceil(total / limit),
-    });
-  } catch {
-    res.status(500).json({ error: 'Server error' });
-  }
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 50));
+  const q = String(req.query.q || '').trim().slice(0, 100);
+  const pattern = q && new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+  const filter = pattern ? { $or: ['action', 'performedByName', 'targetName', 'details'].map(f => ({ [f]: pattern })) } : {};
+
+  const [total, logs] = await Promise.all([
+    AuditLog.countDocuments(filter),
+    AuditLog.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit),
+  ]);
+  res.json({
+    data: logs.map(l => ({
+      id: l._id, action: l.action, performedByName: l.performedByName, targetType: l.targetType,
+      targetName: l.targetName, details: l.details, createdAt: l.createdAt,
+    })),
+    total, page, totalPages: Math.max(1, Math.ceil(total / limit)),
+  });
 });
-
-// ─── Helpers ─────────────────────────────────────────────────────────────────
-function announcementToResponse(a) {
-  return {
-    id: a._id,
-    title: a.title,
-    content: a.content,
-    priority: a.priority,
-    createdAt: a.createdAt,
-    coordinator: a.postedBy ? { name: a.postedBy.name } : null,
-  };
-}
-
-function taskToResponse(t) {
-  return {
-    id: t._id,
-    title: t.title,
-    description: t.description,
-    status: t.status,
-    priority: t.priority,
-    assignedTo: t.assignedTo,
-    createdByName: t.createdByName,
-    order: t.order,
-    createdAt: t.createdAt,
-    updatedAt: t.updatedAt,
-  };
-}
 
 module.exports = router;

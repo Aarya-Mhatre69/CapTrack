@@ -1,331 +1,214 @@
-const router = require('express').Router();
-const multer = require('multer');
+const fs = require('fs');
 const path = require('path');
-const { authenticate, requireTeam } = require('../middleware/auth');
+const crypto = require('crypto');
+const multer = require('multer');
 const Team = require('../models/Team');
+const Task = require('../models/Task');
+const LogEntry = require('../models/LogEntry');
 const Milestone = require('../models/Milestone');
 const Submission = require('../models/Submission');
-const Feedback = require('../models/Feedback');
-const Announcement = require('../models/Announcement');
-const Task = require('../models/Task');
 const logAction = require('../utils/auditLog');
+const notify = require('../utils/notify');
+const s = require('../utils/serialize');
+const teamDetails = require('../utils/teamDetail');
+const { safeRouter, wrap, fail } = require('../utils/http');
+const { authenticate, requireTeam, requireActiveTeam } = require('../middleware/auth');
 const { validate, schemas } = require('../middleware/validate');
-const Comment = require('../models/Comment');
+const { assertMembersFree, assertMentorAvailable, cleanMembers } = require('../utils/registration');
+const { DAY, endOfDay, weekStart } = require('../utils/dates');
+const { UPLOAD_DIR } = require('../config');
 
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, path.join(__dirname, '../../uploads')),
-  filename: (req, file, cb) => {
-    const unique = `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-    cb(null, unique + path.extname(file.originalname));
-  },
-});
-
-const pdfFilter = (req, file, cb) => {
-  if (file.mimetype === 'application/pdf') cb(null, true);
-  else cb(new Error('Only PDF files are allowed'), false);
-};
-
-const upload = multer({ storage, fileFilter: pdfFilter, limits: { fileSize: 10 * 1024 * 1024 } });
-
+const router = safeRouter();
 router.use(authenticate, requireTeam);
 
-// Team info (always available regardless of status)
-router.get('/me', async (req, res) => {
-  try {
-    const team = await Team.findById(req.auth.id)
-      .populate('mentorId', 'id name email department')
-      .populate('requestedMentorId', 'id name email department');
-    if (!team) return res.status(404).json({ error: 'Team not found' });
-    res.json(teamToResponse(team));
-  } catch {
-    res.status(500).json({ error: 'Server error' });
-  }
-});
+// ─── Registration: a rejected team can fix its details and apply again ───────
+router.put('/registration', validate(schemas.teamResubmit), async (req, res) => {
+  const team = req.auth.doc;
+  if (team.status !== 'REJECTED') fail(409, 'Only a rejected registration can be resubmitted');
+  const b = req.body;
+  const members = cleanMembers(b.members);
+  await assertMembersFree([team.rollNumber, ...members.map(m => m.rollNumber)], team._id);
+  if (!b.requestedMentorId) fail(422, 'Choose a mentor to send your request to');
+  await assertMentorAvailable(b.requestedMentorId);
 
-// Project
-router.get('/project', async (req, res) => {
-  try {
-    const team = await Team.findById(req.auth.id);
-    if (!team || !team.projectTitle) return res.json(null);
-    res.json({ id: team._id, title: team.projectTitle, description: team.projectDescription, teamId: team._id, updatedAt: team.updatedAt });
-  } catch {
-    res.status(500).json({ error: 'Server error' });
-  }
-});
-
-router.post('/project', async (req, res) => {
-  const { title, description } = req.body;
-  if (!title?.trim()) return res.status(400).json({ error: 'title is required' });
-  try {
-    const team = await Team.findById(req.auth.id);
-    if (!team) return res.status(404).json({ error: 'Team not found' });
-    if (team.projectTitle) return res.status(409).json({ error: 'Project already exists. Use PUT to update.' });
-    team.projectTitle = title.trim();
-    team.projectDescription = description?.trim() || '';
-    await team.save();
-    res.status(201).json({ id: team._id, title: team.projectTitle, description: team.projectDescription, teamId: team._id, updatedAt: team.updatedAt });
-  } catch {
-    res.status(500).json({ error: 'Server error' });
-  }
-});
-
-router.put('/project', async (req, res) => {
-  const { title, description } = req.body;
-  try {
-    const team = await Team.findById(req.auth.id);
-    if (!team) return res.status(404).json({ error: 'Team not found' });
-    if (title?.trim()) team.projectTitle = title.trim();
-    if (description !== undefined) team.projectDescription = description?.trim() || '';
-    await team.save();
-    res.json({ id: team._id, title: team.projectTitle, description: team.projectDescription, teamId: team._id, updatedAt: team.updatedAt });
-  } catch {
-    res.status(500).json({ error: 'Server error' });
-  }
-});
-
-// Milestones
-router.get('/milestones', async (req, res) => {
-  try {
-    const milestones = await Milestone.find({ teamId: req.auth.id }).sort({ deadline: 1 });
-    const milestoneIds = milestones.map(m => m._id);
-    const feedbacks = await Feedback.find({ milestoneId: { $in: milestoneIds } })
-      .populate('mentorId', 'id name')
-      .sort({ createdAt: -1 });
-
-    const fbByMs = {};
-    feedbacks.forEach(f => {
-      const key = f.milestoneId.toString();
-      if (!fbByMs[key]) fbByMs[key] = [];
-      fbByMs[key].push(feedbackToReview(f));
-    });
-
-    res.json(milestones.map(m => ({
-      id: m._id, title: m.title, deadline: m.deadline, status: m.status, teamId: m.teamId, createdAt: m.createdAt,
-      reviews: fbByMs[m._id.toString()] || [],
-    })));
-  } catch {
-    res.status(500).json({ error: 'Server error' });
-  }
-});
-
-// Submissions
-router.get('/submissions', async (req, res) => {
-  try {
-    const submissions = await Submission.find({ teamId: req.auth.id })
-      .populate('milestoneId', 'title')
-      .sort({ createdAt: -1 });
-    const subIds = submissions.map(s => s._id);
-    const feedbacks = await Feedback.find({ submissionId: { $in: subIds } })
-      .populate('mentorId', 'id name')
-      .sort({ createdAt: -1 });
-
-    const fbBySub = {};
-    feedbacks.forEach(f => {
-      const key = f.submissionId.toString();
-      if (!fbBySub[key]) fbBySub[key] = [];
-      fbBySub[key].push(feedbackToReview(f));
-    });
-
-    res.json(submissions.map(s => ({
-      id: s._id, title: s.title, description: s.description, teamId: s.teamId,
-      milestoneId: s.milestoneId?._id || null, milestoneName: s.milestoneId?.title || null,
-      files: s.files || [], version: s.version || 1, createdAt: s.createdAt,
-      reviews: fbBySub[s._id.toString()] || [],
-    })));
-  } catch {
-    res.status(500).json({ error: 'Server error' });
-  }
-});
-
-router.post('/submissions', async (req, res, next) => {
-  // Block submission uploads for non-active teams
-  const team = await Team.findById(req.auth.id).select('status');
-  if (team?.status !== 'ACTIVE') {
-    return res.status(403).json({ error: 'Your team must be activated by the coordinator before submitting.' });
-  }
-  next();
-}, (req, res, next) => {
-  upload.array('files', 5)(req, res, (err) => {
-    if (err) return res.status(400).json({ error: err.message });
-    next();
+  Object.assign(team.leader, {
+    name: b.leaderName, cgpi: b.leaderCgpi, department: b.leaderDepartment, division: b.leaderDivision.toUpperCase(),
   });
-}, async (req, res) => {
-  const { title, description, milestoneId } = req.body;
-  if (!title?.trim()) return res.status(400).json({ error: 'title is required' });
-  if (!milestoneId) return res.status(400).json({ error: 'Please select a milestone for this submission' });
+  Object.assign(team, {
+    members, type: b.type, remark: b.type, requestedMentorId: b.requestedMentorId,
+    mentorId: null, status: 'PENDING', rejectionReason: null, mentorApprovedAt: null,
+  });
+  await team.save();
+  await logAction({
+    action: 'TEAM_RESUBMITTED', performedByName: b.leaderName, performedByTeam: team._id,
+    targetType: 'team', targetId: team._id, targetName: team.teamUniqueId,
+  });
+  await notify(b.requestedMentorId, {
+    title: 'Team request resubmitted', body: `Team ${team.teamUniqueId} has applied again.`, link: '/mentor/approvals',
+  });
+  res.json(s.team(team));
+});
+
+// Everything below needs an activated team.
+router.use(requireActiveTeam);
+
+// One call for the whole workspace: milestones, submissions, logbook and published marks.
+router.get('/workspace', async (req, res) => {
+  const team = await Team.findById(req.auth.id).populate('mentorId', 'name email department');
+  res.json((await teamDetails([team], { publishedOnly: true }))[0]);
+});
+
+router.put('/project', validate(schemas.project), async (req, res) => {
+  const team = req.auth.doc;
+  team.projectTitle = req.body.title;
+  team.projectDescription = req.body.description;
+  await team.save();
+  await logAction({
+    action: 'PROJECT_UPDATED', performedByName: req.auth.teamCode, performedByTeam: team._id,
+    targetType: 'team', targetId: team._id, targetName: team.teamUniqueId, details: req.body.title,
+  });
+  res.json({ projectTitle: team.projectTitle, projectDescription: team.projectDescription });
+});
+
+// ─── Submissions ─────────────────────────────────────────────────────────────
+const upload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, cb) => fs.mkdir(UPLOAD_DIR, { recursive: true }, err => cb(err, UPLOAD_DIR)),
+    // Never reuse the uploader's extension.
+    filename: (req, file, cb) => cb(null, `${Date.now()}-${crypto.randomBytes(8).toString('hex')}.pdf`),
+  }),
+  fileFilter: (req, file, cb) => {
+    const ok = file.mimetype === 'application/pdf' && path.extname(file.originalname).toLowerCase() === '.pdf';
+    cb(ok ? null : new Error('Only PDF files are allowed'), ok);
+  },
+  limits: { fileSize: 10 * 1024 * 1024, files: 5, fields: 10 },
+});
+
+const receiveFiles = (req, res, next) => upload.array('files', 5)(req, res, err => {
+  if (!err) return next();
+  const message = err.code === 'LIMIT_FILE_SIZE' ? 'Each file must be 10 MB or smaller' : err.message;
+  return res.status(400).json({ error: message });
+});
+
+// The browser-supplied MIME type can be faked, so check the file's own signature.
+async function isPdf(filePath) {
+  const handle = await fs.promises.open(filePath, 'r');
   try {
-    const milestone = await Milestone.findOne({ _id: milestoneId, teamId: req.auth.id });
-    if (!milestone) return res.status(404).json({ error: 'Milestone not found for your team' });
+    const { buffer } = await handle.read(Buffer.alloc(5), 0, 5, 0);
+    return buffer.toString('latin1') === '%PDF-';
+  } finally { await handle.close(); }
+}
 
-    const files = (req.files || []).map(f => ({
-      filename: f.originalname, storedName: f.filename,
-      path: `/uploads/${f.filename}`, mimetype: f.mimetype, size: f.size,
-    }));
+const discard = files => Promise.all((files || []).map(f => fs.promises.unlink(f.path).catch(() => {})));
 
-    const prevCount = await Submission.countDocuments({ teamId: req.auth.id, milestoneId });
-    const submission = await Submission.create({
-      teamId: req.auth.id, milestoneId, title: title.trim(),
-      description: description?.trim() || '', files,
-      version: prevCount + 1,
-    });
+async function createSubmission(req, res) {
+  const title = String(req.body.title || '').trim().slice(0, 200);
+  const description = String(req.body.description || '').trim().slice(0, 3000);
+  const milestoneId = String(req.body.milestoneId || '');
+  if (!title) fail(422, 'Title is required');
+  if (!/^[a-f\d]{24}$/i.test(milestoneId)) fail(422, 'Select a milestone for this submission');
+  if (!req.files?.length) fail(422, 'Attach at least one PDF');
 
-    await logAction({
-      action: 'SUBMISSION_UPLOADED',
-      performedByName: req.auth.teamCode,
-      performedByTeam: req.auth.id,
-      targetType: 'submission',
-      targetId: submission._id,
-      targetName: title.trim(),
-      details: `Milestone: ${milestone.title}. Files: ${files.length}`,
-    });
+  const milestone = await Milestone.findOne({ _id: milestoneId, teamId: req.auth.id });
+  if (!milestone) fail(404, 'Milestone not found for your team');
+  if (milestone.status === 'APPROVED') fail(409, 'This milestone is already approved');
+  for (const f of req.files) {
+    if (!(await isPdf(f.path))) fail(422, `“${f.originalname}” is not a valid PDF`);
+  }
 
-    res.status(201).json({
-      id: submission._id, title: submission.title, description: submission.description,
-      teamId: submission.teamId, milestoneId: submission.milestoneId, milestoneName: milestone.title,
-      files: submission.files, version: submission.version, createdAt: submission.createdAt, reviews: [],
-    });
+  const latest = await Submission.findOne({ teamId: req.auth.id, milestoneId }).sort({ version: -1 }).select('version');
+  const submission = await Submission.create({
+    teamId: req.auth.id, milestoneId, title, description,
+    version: (latest?.version || 0) + 1,
+    isLate: new Date() > endOfDay(milestone.deadline),
+    files: req.files.map(f => ({
+      // Multer reads names as latin1; restore non-English characters.
+      filename: Buffer.from(f.originalname, 'latin1').toString('utf8'),
+      storedName: f.filename, mimetype: 'application/pdf', size: f.size,
+    })),
+  });
+  milestone.status = 'SUBMITTED';
+  await milestone.save();
+
+  await logAction({
+    action: 'SUBMISSION_UPLOADED', performedByName: req.auth.teamCode, performedByTeam: req.auth.id,
+    targetType: 'submission', targetId: submission._id, targetName: title,
+    details: `Milestone: ${milestone.title}. v${submission.version}${submission.isLate ? ' (late)' : ''}`,
+  });
+  await notify(req.auth.doc.mentorId, {
+    title: `Team ${req.auth.teamCode} submitted v${submission.version}`, body: `${title} for ${milestone.title}`, link: '/mentor/reviews',
+  });
+
+  res.status(201).json(s.submission(submission));
+}
+
+router.post('/submissions', receiveFiles, wrap(async (req, res) => {
+  try {
+    await createSubmission(req, res);
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Server error' });
+    await discard(req.files); // a rejected upload must not stay on disk
+    throw err;
   }
+}));
+
+// ─── Weekly logbook ──────────────────────────────────────────────────────────
+router.put('/logbook', validate(schemas.logEntry), async (req, res) => {
+  const { weekOf, workDone, nextPlan, blockers } = req.body;
+  const week = weekStart(new Date(`${weekOf}T12:00:00+05:30`));
+  const current = weekStart();
+  if (Number.isNaN(week.getTime())) fail(422, 'That date is not valid');
+  if (week > current) fail(422, 'You cannot log a future week');
+  const existing = await LogEntry.findOne({ teamId: req.auth.id, weekStart: week });
+  if (existing?.status === 'SIGNED') fail(409, 'Your mentor has signed this week, so it can no longer be edited');
+  // Older weeks can only be corrected if the mentor sent them back, so the record is not back-filled later.
+  if (current - week > 21 * DAY && existing?.status !== 'RETURNED') fail(422, 'Entries can be added up to three weeks back');
+
+  const entry = existing || new LogEntry({ teamId: req.auth.id, weekStart: week });
+  Object.assign(entry, { workDone, nextPlan, blockers, status: 'SUBMITTED' });
+  await entry.save();
+  await notify(req.auth.doc.mentorId, { title: `Logbook entry from team ${req.auth.teamCode}`, body: workDone, link: '/mentor/logbook' });
+  res.json(s.logEntry(entry));
 });
 
-// Announcements
-router.get('/announcements', async (req, res) => {
-  try {
-    const announcements = await Announcement.find().populate('postedBy', 'name').sort({ createdAt: -1 });
-    res.json(announcements.map(announcementToResponse));
-  } catch {
-    res.status(500).json({ error: 'Server error' });
-  }
-});
+// ─── Task board ──────────────────────────────────────────────────────────────
+const toDate = v => (v ? new Date(`${v}T12:00:00+05:30`) : null);
 
-// ─── Kanban ───────────────────────────────────────────────────────────────────
 router.get('/kanban', async (req, res) => {
-  try {
-    const tasks = await Task.find({ teamId: req.auth.id }).sort({ order: 1, createdAt: 1 });
-    res.json(tasks.map(taskToResponse));
-  } catch {
-    res.status(500).json({ error: 'Server error' });
-  }
+  const tasks = await Task.find({ teamId: req.auth.id }).sort({ order: 1, createdAt: 1 });
+  res.json(tasks.map(s.task));
 });
 
-router.post('/kanban', validate(schemas.kanbanTaskCreate), async (req, res) => {
-  const { title, description, priority, assignedTo } = req.body;
-  if (!title?.trim()) return res.status(400).json({ error: 'title is required' });
-  try {
-    const team = await Team.findById(req.auth.id).select('leader teamUniqueId');
-    const task = await Task.create({
-      teamId: req.auth.id,
-      title: title.trim(),
-      description: description?.trim() || '',
-      priority: ['LOW', 'MEDIUM', 'HIGH'].includes(priority) ? priority : 'MEDIUM',
-      assignedTo: assignedTo?.trim() || '',
-      createdByName: team?.leader?.name || team?.teamUniqueId || 'Team',
-      status: 'TODO',
-    });
-    res.status(201).json(taskToResponse(task));
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Server error' });
-  }
+router.post('/kanban', validate(schemas.taskCreate), async (req, res) => {
+  const status = req.body.status || 'TODO';
+  const last = await Task.findOne({ teamId: req.auth.id, status }).sort({ order: -1 }).select('order');
+  const created = await Task.create({
+    ...req.body, status, dueDate: toDate(req.body.dueDate), order: (last?.order ?? -1) + 1,
+    teamId: req.auth.id, createdByName: req.auth.name,
+  });
+  res.status(201).json(s.task(created));
 });
 
-router.put('/kanban/:id', validate(schemas.kanbanTaskUpdate), async (req, res) => {
-  const { title, description, status, priority, assignedTo, order } = req.body;
-  try {
-    const task = await Task.findOne({ _id: req.params.id, teamId: req.auth.id });
-    if (!task) return res.status(404).json({ error: 'Task not found' });
+// Sets a column's full order in one step; used both to reorder and to move between columns.
+router.put('/kanban/reorder', validate(schemas.taskReorder), async (req, res) => {
+  const { status, ids } = req.body;
+  await Task.bulkWrite(ids.map((id, order) => ({
+    updateOne: { filter: { _id: id, teamId: req.auth.id }, update: { $set: { status, order } } },
+  })));
+  res.json({ ok: true });
+});
 
-    if (title?.trim()) task.title = title.trim();
-    if (description !== undefined) task.description = description?.trim() || '';
-    if (status && ['TODO', 'IN_PROGRESS', 'REVIEW', 'DONE'].includes(status)) task.status = status;
-    if (priority && ['LOW', 'MEDIUM', 'HIGH'].includes(priority)) task.priority = priority;
-    if (assignedTo !== undefined) task.assignedTo = assignedTo?.trim() || '';
-    if (order !== undefined) task.order = order;
-    await task.save();
-
-    res.json(taskToResponse(task));
-  } catch {
-    res.status(500).json({ error: 'Server error' });
-  }
+router.put('/kanban/:id', validate(schemas.taskUpdate), async (req, res) => {
+  const update = { ...req.body };
+  if ('dueDate' in update) update.dueDate = toDate(update.dueDate);
+  const updated = await Task.findOneAndUpdate({ _id: req.params.id, teamId: req.auth.id }, update, { new: true, runValidators: true });
+  if (!updated) fail(404, 'Task not found');
+  res.json(s.task(updated));
 });
 
 router.delete('/kanban/:id', async (req, res) => {
-  try {
-    await Task.findOneAndDelete({ _id: req.params.id, teamId: req.auth.id });
-    res.json({ message: 'Deleted' });
-  } catch {
-    res.status(500).json({ error: 'Server error' });
-  }
+  const removed = await Task.findOneAndDelete({ _id: req.params.id, teamId: req.auth.id });
+  if (!removed) fail(404, 'Task not found');
+  res.json({ ok: true });
 });
-
-// ─── Comments ────────────────────────────────────────────────────────────────
-router.get('/submissions/:id/comments', async (req, res) => {
-  try {
-    const sub = await Submission.findOne({ _id: req.params.id, teamId: req.auth.id });
-    if (!sub) return res.status(404).json({ error: 'Submission not found' });
-    const comments = await Comment.find({ submissionId: req.params.id }).sort({ createdAt: 1 });
-    res.json(comments.map(commentToResponse));
-  } catch { res.status(500).json({ error: 'Server error' }); }
-});
-
-router.post('/submissions/:id/comments', async (req, res) => {
-  const { body } = req.body;
-  if (!body?.trim()) return res.status(400).json({ error: 'body is required' });
-  try {
-    const sub = await Submission.findOne({ _id: req.params.id, teamId: req.auth.id });
-    if (!sub) return res.status(404).json({ error: 'Submission not found' });
-    const team = await Team.findById(req.auth.id).select('leader teamUniqueId');
-    const comment = await Comment.create({
-      submissionId: req.params.id,
-      authorId: req.auth.id,
-      authorType: 'team',
-      authorName: team?.leader?.name || team?.teamUniqueId || 'Team',
-      body: body.trim(),
-    });
-    res.status(201).json(commentToResponse(comment));
-  } catch { res.status(500).json({ error: 'Server error' }); }
-});
-
-// ─── Helpers ─────────────────────────────────────────────────────────────────
-function teamToResponse(team) {
-  return {
-    id: team._id,
-    teamCode: team.teamUniqueId,
-    teamUniqueId: team.teamUniqueId,
-    rollNumber: team.rollNumber,
-    leader: team.leader,
-    leaderName: team.leader.name,
-    members: team.members,
-    memberNames: team.members.map(m => m.name),
-    projectTitle: team.projectTitle,
-    projectDescription: team.projectDescription,
-    project: team.projectTitle ? { title: team.projectTitle, description: team.projectDescription } : null,
-    mentor: team.mentorId ? { id: team.mentorId._id, name: team.mentorId.name, email: team.mentorId.email, department: team.mentorId.department } : null,
-    requestedMentor: team.requestedMentorId ? { id: team.requestedMentorId._id, name: team.requestedMentorId.name, email: team.requestedMentorId.email, department: team.requestedMentorId.department } : null,
-    mentorId: team.mentorId?._id || null,
-    status: team.status,
-    type: team.type,
-    rejectionReason: team.rejectionReason,
-    createdAt: team.createdAt,
-  };
-}
-
-function feedbackToReview(f) {
-  return { id: f._id, comment: f.comment, approved: f.approved, createdAt: f.createdAt, mentor: f.mentorId ? { id: f.mentorId._id, name: f.mentorId.name } : null };
-}
-
-function announcementToResponse(a) {
-  return { id: a._id, title: a.title, content: a.content, priority: a.priority, createdAt: a.createdAt, coordinator: a.postedBy ? { name: a.postedBy.name } : null };
-}
-
-function commentToResponse(c) {
-  return { id: c._id, body: c.body, authorName: c.authorName, authorType: c.authorType, createdAt: c.createdAt };
-}
-
-function taskToResponse(t) {
-  return { id: t._id, title: t.title, description: t.description, status: t.status, priority: t.priority, assignedTo: t.assignedTo, createdByName: t.createdByName, order: t.order, createdAt: t.createdAt, updatedAt: t.updatedAt };
-}
 
 module.exports = router;

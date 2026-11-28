@@ -9,4 +9,7 @@ const feedbackSchema = new mongoose.Schema({
   approved: { type: Boolean, default: null },
 }, { timestamps: true });
 
+feedbackSchema.index({ teamId: 1 });
+feedbackSchema.index({ submissionId: 1 });
+
 module.exports = mongoose.model('Feedback', feedbackSchema);

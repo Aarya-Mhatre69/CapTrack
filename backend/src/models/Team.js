@@ -37,6 +37,10 @@ const teamSchema = new mongoose.Schema({
   rejectionReason: { type: String, default: null },
   mentorApprovedAt: { type: Date, default: null },
   coordinatorActivatedAt: { type: Date, default: null },
+  tokenVersion: { type: Number, default: 0 },
 }, { timestamps: true });
+
+teamSchema.index({ mentorId: 1 });
+teamSchema.index({ requestedMentorId: 1, status: 1 });
 
 module.exports = mongoose.model('Team', teamSchema);
