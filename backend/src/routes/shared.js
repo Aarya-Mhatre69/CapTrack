@@ -1,7 +1,5 @@
 // Routes used by more than one role. Access to a team's records is decided in one place: loadTeam().
 // Authentication is applied per route, so unknown /api paths still fall through to a 404.
-const fs = require('fs');
-const path = require('path');
 const bcrypt = require('bcryptjs');
 const Team = require('../models/Team');
 const User = require('../models/User');
@@ -22,7 +20,7 @@ const { validate, schemas } = require('../middleware/validate');
 const { setPassword } = require('../utils/accounts');
 const { loadConfig, phaseResponse } = require('../utils/phase');
 const { academicYear } = require('../utils/dates');
-const { UPLOAD_DIR } = require('../config');
+const storage = require('../utils/storage');
 
 const router = safeRouter();
 
@@ -100,11 +98,11 @@ router.get('/submissions/:id/files/:index', authenticate, async (req, res) => {
   const { submission } = await loadSubmission(req.auth, req.params.id);
   const file = submission.files[Number(req.params.index)];
   if (!file?.storedName) fail(404, 'File not found');
-  const fullPath = path.join(UPLOAD_DIR, path.basename(file.storedName));
-  if (!fs.existsSync(fullPath)) fail(404, 'This file is no longer on the server');
+  const stream = await storage.open(file.storedName);
+  if (!stream) fail(404, 'This file is no longer on the server');
   res.attachment(file.filename);
   res.set({ 'Content-Type': 'application/pdf', 'X-Content-Type-Options': 'nosniff' });
-  fs.createReadStream(fullPath).on('error', () => res.destroy()).pipe(res);
+  stream.on('error', () => res.destroy()).pipe(res);
 });
 
 router.get('/submissions/:id/comments', authenticate, async (req, res) => {

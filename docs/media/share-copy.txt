@@ -1,0 +1,1 @@
+I built CapTrack: open-source capstone tracking for colleges. Teams, mentors and coordinators share one record, with a signed weekly logbook, rubric marks and drag-and-drop mentor allocation. Run it yourself: github.com/Aarya-Mhatre69/CapTrack

@@ -252,6 +252,18 @@ if (!local) {
     assert.equal((await call('GET', '/mentor/teams', { token: ctx.mentor })).status, 401);
   });
 
+  test('public demo mode blocks actions that would spoil the demo for others', async () => {
+    process.env.DEMO_MODE = 'true';
+    try {
+      for (const [method, route] of [['PUT', '/me/password'], ['PUT', '/ME/Password/'], ['POST', '/student/submissions']]) {
+        assert.equal((await call(method, route, { token: ctx.coord, body: {} })).status, 403, route);
+      }
+      await ok('GET', '/coordinator/overview', { token: ctx.coord });
+    } finally {
+      delete process.env.DEMO_MODE;
+    }
+  });
+
   test('repeated wrong passwords are throttled per account', async () => {
     let last;
     for (let i = 0; i < 12; i += 1) {
