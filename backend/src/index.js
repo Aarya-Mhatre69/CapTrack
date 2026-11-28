@@ -40,6 +40,7 @@ app.use('/api/auth/register', limiter({ windowMs: 60 * 60 * 1000, limit: 200 }))
 app.use('/api/auth/register/coordinator', limiter({ limit: 10, skipSuccessfulRequests: true }));
 
 app.get('/api/health', (req, res) => res.json({ status: 'ok' }));
+app.use('/api', require('./middleware/demoGuard'));
 app.use('/api/auth', require('./routes/auth'));
 app.use('/api/student', require('./routes/student'));
 app.use('/api/mentor', require('./routes/mentor'));
@@ -49,7 +50,8 @@ app.use('/api', require('./routes/shared'));
 app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
 
 // Uploaded reports are deliberately not served statically; see GET /api/submissions/:id/files/:index.
-if (production) {
+// On Vercel the static site is served by Vercel itself.
+if (production && !process.env.VERCEL) {
   const buildPath = path.join(__dirname, '../../frontend/build');
   app.use(helmet.contentSecurityPolicy({
     directives: {

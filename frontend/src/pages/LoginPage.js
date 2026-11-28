@@ -7,12 +7,13 @@ import TeamForm from '../components/TeamForm';
 import { Logo } from '../components/Layout';
 import { Credentials, Field, Segmented } from '../components/ui';
 
-// Demo shortcuts exist only when a developer opts in locally; they are never in a normal build.
-const DEMO = process.env.REACT_APP_DEMO === 'true' && process.env.NODE_ENV !== 'production'
+// One-click demo accounts are strictly opt-in: local development, or a throwaway public demo.
+// Never set REACT_APP_DEMO on a deployment that holds real records.
+const DEMO = process.env.REACT_APP_DEMO === 'true'
   ? [
-    ['Team 2026001', { teamCode: '2026001', password: 'Pass1234' }],
-    ['Mentor', { email: 'chetana@capstone.edu', password: 'password123' }],
-    ['Coordinator', { email: 'smitha.dange@capstone.edu', password: 'password123' }],
+    ['Student', 'Aarav Patel', { teamCode: '2026001', password: 'Demo@1234' }],
+    ['Mentor', 'Prof. Rajesh Iyer', { email: 'mentor@demo.edu', password: 'Demo@1234' }],
+    ['Coordinator', 'Dr. Priya Sharma', { email: 'coordinator@demo.edu', password: 'Demo@1234' }],
   ] : [];
 
 const FEATURES = [
@@ -29,19 +30,22 @@ function SignIn({ staff, prefill }) {
   const [busy, setBusy] = useState(false);
   const set = key => e => setForm(f => ({ ...f, [key]: e.target.value }));
 
-  const submit = async e => {
-    e.preventDefault();
+  const signIn = async body => {
     setError('');
     setBusy(true);
     try {
-      const body = staff ? { email: form.email, password: form.password } : { teamCode: form.teamCode.trim(), password: form.password };
-      const data = await api.post(`/auth/login/${staff ? 'user' : 'team'}`, body);
+      const data = await api.post(`/auth/login/${body.email ? 'user' : 'team'}`, body);
       login(data.token, data.user);
       navigate('/');
     } catch (err) {
       setError(err.message);
       setBusy(false);
     }
+  };
+
+  const submit = e => {
+    e.preventDefault();
+    signIn(staff ? { email: form.email, password: form.password } : { teamCode: form.teamCode.trim(), password: form.password });
   };
 
   return (
@@ -54,8 +58,17 @@ function SignIn({ staff, prefill }) {
       <button type="submit" className="btn-primary w-full py-3" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}<Icon name="arrow" /></button>
       <p className="text-center text-xs text-slate-500">Forgot your password? Ask your coordinator to reset it.</p>
       {DEMO.length > 0 && (
-        <div className="flex flex-wrap justify-center gap-2 border-t border-slate-100 pt-3">
-          {DEMO.filter(([, v]) => !!v.email === staff).map(([label, values]) => <button key={label} type="button" className="btn-secondary btn-sm" onClick={() => setForm(f => ({ ...f, ...values }))}>Demo: {label}</button>)}
+        <div className="border-t border-slate-100 pt-4">
+          <p className="mb-2 text-center text-xs font-semibold text-slate-500">Quick demo login</p>
+          <div className="grid gap-2 sm:grid-cols-3">
+            {DEMO.map(([role, name, body]) => (
+              <button key={role} type="button" disabled={busy} onClick={() => signIn(body)}
+                className="card-hover px-2 py-2.5 text-center disabled:opacity-50">
+                <span className="block text-sm font-bold text-brand-700">{role}</span>
+                <span className="block truncate text-xs text-slate-500">{name}</span>
+              </button>
+            ))}
+          </div>
         </div>
       )}
     </form>

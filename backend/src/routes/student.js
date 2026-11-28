@@ -17,6 +17,7 @@ const { validate, schemas } = require('../middleware/validate');
 const { assertMembersFree, assertMentorAvailable, cleanMembers } = require('../utils/registration');
 const { DAY, endOfDay, weekStart } = require('../utils/dates');
 const { UPLOAD_DIR } = require('../config');
+const storage = require('../utils/storage');
 
 const router = safeRouter();
 router.use(authenticate, requireTeam);
@@ -71,35 +72,40 @@ router.put('/project', validate(schemas.project), async (req, res) => {
 });
 
 // ─── Submissions ─────────────────────────────────────────────────────────────
+// Never reuse the uploader's file name or extension.
+const newStoredName = () => `${Date.now()}-${crypto.randomBytes(8).toString('hex')}.pdf`;
+// Serverless hosts cap the request body at about 4.5 MB.
+const MAX_UPLOAD_MB = Number(process.env.MAX_UPLOAD_MB) || (process.env.VERCEL ? 4 : 10);
+
 const upload = multer({
-  storage: multer.diskStorage({
+  storage: storage.useGridFs() ? multer.memoryStorage() : multer.diskStorage({
     destination: (req, file, cb) => fs.mkdir(UPLOAD_DIR, { recursive: true }, err => cb(err, UPLOAD_DIR)),
-    // Never reuse the uploader's extension.
-    filename: (req, file, cb) => cb(null, `${Date.now()}-${crypto.randomBytes(8).toString('hex')}.pdf`),
+    filename: (req, file, cb) => cb(null, newStoredName()),
   }),
   fileFilter: (req, file, cb) => {
     const ok = file.mimetype === 'application/pdf' && path.extname(file.originalname).toLowerCase() === '.pdf';
     cb(ok ? null : new Error('Only PDF files are allowed'), ok);
   },
-  limits: { fileSize: 10 * 1024 * 1024, files: 5, fields: 10 },
+  limits: { fileSize: MAX_UPLOAD_MB * 1024 * 1024, files: 5, fields: 10 },
 });
 
 const receiveFiles = (req, res, next) => upload.array('files', 5)(req, res, err => {
   if (!err) return next();
-  const message = err.code === 'LIMIT_FILE_SIZE' ? 'Each file must be 10 MB or smaller' : err.message;
+  const message = err.code === 'LIMIT_FILE_SIZE' ? `Each file must be ${MAX_UPLOAD_MB} MB or smaller` : err.message;
   return res.status(400).json({ error: message });
 });
 
 // The browser-supplied MIME type can be faked, so check the file's own signature.
-async function isPdf(filePath) {
-  const handle = await fs.promises.open(filePath, 'r');
+async function isPdf(file) {
+  if (file.buffer) return file.buffer.subarray(0, 5).toString('latin1') === '%PDF-';
+  const handle = await fs.promises.open(file.path, 'r');
   try {
     const { buffer } = await handle.read(Buffer.alloc(5), 0, 5, 0);
     return buffer.toString('latin1') === '%PDF-';
   } finally { await handle.close(); }
 }
 
-const discard = files => Promise.all((files || []).map(f => fs.promises.unlink(f.path).catch(() => {})));
+const discard = files => Promise.all((files || []).map(f => (f.filename ? storage.remove(f.filename).catch(() => {}) : null)));
 
 async function createSubmission(req, res) {
   const title = String(req.body.title || '').trim().slice(0, 200);
@@ -113,7 +119,12 @@ async function createSubmission(req, res) {
   if (!milestone) fail(404, 'Milestone not found for your team');
   if (milestone.status === 'APPROVED') fail(409, 'This milestone is already approved');
   for (const f of req.files) {
-    if (!(await isPdf(f.path))) fail(422, `“${f.originalname}” is not a valid PDF`);
+    if (!(await isPdf(f))) fail(422, `“${f.originalname}” is not a valid PDF`);
+  }
+  // Memory uploads are written only after every check has passed.
+  for (const f of req.files.filter(x => x.buffer)) {
+    f.filename = newStoredName();
+    await storage.put(f.filename, f.buffer);
   }
 
   const latest = await Submission.findOne({ teamId: req.auth.id, milestoneId }).sort({ version: -1 }).select('version');

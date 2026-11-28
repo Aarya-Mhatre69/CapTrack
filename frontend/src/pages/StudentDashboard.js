@@ -241,7 +241,10 @@ function Calendar({ team }) {
 
 // ─── Submissions ────────────────────────────────────────────────────────────
 const MAX_FILES = 5;
-const MAX_BYTES = 10 * 1024 * 1024;
+// Some hosts limit the whole request, so a smaller limit then applies to all files together.
+const HOST_LIMIT_MB = Number(process.env.REACT_APP_MAX_UPLOAD_MB) || 0;
+const MAX_MB = HOST_LIMIT_MB || 10;
+const MAX_BYTES = MAX_MB * 1024 * 1024;
 
 function DropZone({ files, onChange }) {
   const toast = useToast();
@@ -250,7 +253,11 @@ function DropZone({ files, onChange }) {
   const add = list => {
     const incoming = Array.from(list);
     const good = incoming.filter(f => /\.pdf$/i.test(f.name) && f.size <= MAX_BYTES);
-    if (good.length < incoming.length) toast('Only PDF files up to 10 MB can be added', 'warning');
+    if (good.length < incoming.length) toast(`Only PDF files up to ${MAX_MB} MB can be added`, 'warning');
+    if (HOST_LIMIT_MB && [...files, ...good].reduce((sum, f) => sum + f.size, 0) > MAX_BYTES) {
+      toast(`All files together must be under ${HOST_LIMIT_MB} MB`, 'warning');
+      return;
+    }
     if (files.length + good.length > MAX_FILES) toast(`You can attach up to ${MAX_FILES} files`, 'warning');
     onChange([...files, ...good].slice(0, MAX_FILES));
   };
@@ -261,7 +268,7 @@ function DropZone({ files, onChange }) {
         className={`rounded-2xl border-2 border-dashed p-6 text-center transition ${over ? 'border-brand-500 bg-brand-50' : 'border-slate-300 bg-slate-50'}`}>
         <Icon name="upload" className="mx-auto h-7 w-7 text-brand-600" />
         <p className="mt-2 text-sm font-semibold">Drag PDF files here, or <button type="button" className="link" onClick={() => input.current.click()}>browse</button></p>
-        <p className="text-xs text-slate-500">Up to {MAX_FILES} files, 10 MB each</p>
+        <p className="text-xs text-slate-500">Up to {MAX_FILES} files, {MAX_MB} MB {HOST_LIMIT_MB ? 'in total' : 'each'}</p>
         <input ref={input} type="file" accept=".pdf,application/pdf" multiple className="sr-only" tabIndex={-1} aria-label="Choose PDF files" onChange={e => { add(e.target.files); e.target.value = ''; }} />
       </div>
       {files.length > 0 && (

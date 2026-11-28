@@ -1,7 +1,10 @@
 {
-  "name": "capstone-monitoring-system",
-  "version": "1.0.0",
+  "name": "captrack",
+  "version": "2.0.0",
   "scripts": {
+    "setup": "node scripts/setup.js",
+    "seed": "npm run seed --prefix backend",
+    "test": "npm test --prefix backend",
     "dev": "concurrently \"npm run dev:backend\" \"npm run dev:frontend\"",
     "dev:backend": "cd backend && npm run dev",
     "dev:frontend": "cd frontend && npm start",
